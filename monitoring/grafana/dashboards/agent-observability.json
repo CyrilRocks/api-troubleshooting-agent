@@ -1,0 +1,185 @@
+{
+  "uid": "api-troubleshooting-agent-v1",
+  "title": "AI API Troubleshooting Agent — SRE & Cost Observability",
+  "tags": ["sre", "ai-agent", "fastapi", "redis", "prometheus"],
+  "timezone": "browser",
+  "schemaVersion": 39,
+  "version": 1,
+  "refresh": "10s",
+  "time": { "from": "now-1h", "to": "now" },
+  "panels": [
+    {
+      "id": 1,
+      "title": "Incident Triage Rate (req/s)",
+      "type": "stat",
+      "gridPos": { "h": 4, "w": 6, "x": 0, "y": 0 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "reqps",
+          "decimals": 2,
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "green", "value": null },
+              { "color": "yellow", "value": 2 },
+              { "color": "red", "value": 10 }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "targets": [
+        { "refId": "A", "expr": "sum(rate(agent_incidents_classified_total[5m])) or vector(0)" }
+      ]
+    },
+    {
+      "id": 2,
+      "title": "Redis Dedup Hit Ratio (LLM Cost Saved)",
+      "type": "stat",
+      "gridPos": { "h": 4, "w": 6, "x": 6, "y": 0 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percent",
+          "decimals": 1,
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "blue", "value": null },
+              { "color": "green", "value": 30 }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "100 * (sum(increase(agent_dedup_lookups_total{result=\"hit\"}[1h])) / clamp_min(sum(increase(agent_dedup_lookups_total[1h])), 1))"
+        }
+      ]
+    },
+    {
+      "id": 3,
+      "title": "Webhook Delivery Success (1h)",
+      "type": "stat",
+      "gridPos": { "h": 4, "w": 6, "x": 12, "y": 0 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percent",
+          "decimals": 1,
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "red", "value": null },
+              { "color": "yellow", "value": 90 },
+              { "color": "green", "value": 99 }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "100 * (sum(increase(agent_alert_notifications_total{outcome=\"sent\"}[1h])) / clamp_min(sum(increase(agent_alert_notifications_total{outcome=~\"sent|failed\"}[1h])), 1))"
+        }
+      ]
+    },
+    {
+      "id": 4,
+      "title": "Auth & Rate-Limit Blocks (1h)",
+      "type": "stat",
+      "gridPos": { "h": 4, "w": 6, "x": 18, "y": 0 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "decimals": 0,
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "green", "value": null },
+              { "color": "orange", "value": 5 },
+              { "color": "red", "value": 25 }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "(sum(increase(agent_auth_failures_total[1h])) or vector(0)) + (sum(increase(agent_inbound_rate_limit_exceeded_total[1h])) or vector(0))"
+        }
+      ]
+    },
+    {
+      "id": 5,
+      "title": "Incidents by Category & Severity",
+      "type": "timeseries",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 4 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "fieldConfig": { "defaults": { "unit": "reqps" }, "overrides": [] },
+      "targets": [
+        {
+          "refId": "A",
+          "legendFormat": "{{severity}} — {{category}}",
+          "expr": "sum by (category, severity) (rate(agent_incidents_classified_total[5m]))"
+        }
+      ]
+    },
+    {
+      "id": 6,
+      "title": "Redis Dedup Hits vs Fresh LLM Diagnoses",
+      "type": "timeseries",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 4 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "fieldConfig": { "defaults": { "unit": "ops" }, "overrides": [] },
+      "targets": [
+        {
+          "refId": "A",
+          "legendFormat": "{{result}} ({{backend}})",
+          "expr": "sum by (result, backend) (rate(agent_dedup_lookups_total[5m]))"
+        }
+      ]
+    },
+    {
+      "id": 7,
+      "title": "Webhook Deliveries & Storm Suppressions (Slack / PagerDuty)",
+      "type": "timeseries",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 12 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "fieldConfig": { "defaults": { "unit": "ops" }, "overrides": [] },
+      "targets": [
+        {
+          "refId": "A",
+          "legendFormat": "{{channel}} — {{outcome}}",
+          "expr": "sum by (channel, outcome) (rate(agent_alert_notifications_total[5m]))"
+        }
+      ]
+    },
+    {
+      "id": 8,
+      "title": "Endpoint P95 Latency & Inbound Security Blocks",
+      "type": "timeseries",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 12 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "fieldConfig": { "defaults": { "unit": "s" }, "overrides": [] },
+      "targets": [
+        {
+          "refId": "A",
+          "legendFormat": "P95 Latency {{route}}",
+          "expr": "histogram_quantile(0.95, sum by (le, route) (rate(agent_http_request_duration_seconds_bucket[5m])))"
+        },
+        {
+          "refId": "B",
+          "legendFormat": "Rate-Limited {{route}} (req/s)",
+          "expr": "sum by (route) (rate(agent_inbound_rate_limit_exceeded_total[5m]))"
+        }
+      ]
+    }
+  ]
+}

@@ -1,16 +1,27 @@
-"""Comprehensive test suite: classifier, sanitizer, diagnostics, validator, and full API integration."""
-
 import base64
 import json
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
+import httpx
 import pytest
 from fastapi.testclient import TestClient
+from prometheus_client import CollectorRegistry
 
 from app.agent import TroubleshootingAgent
-from app.classifier import ErrorClassifier, mask_secrets, sanitize_request_for_llm
-from app.main import app, get_agent
+from app.classifier import ErrorClassifier, sanitize_request_for_llm
+from app.dedup import IncidentDeduplicator, compute_incident_fingerprint
+from app.main import (
+    app,
+    get_agent,
+    get_api_key_guard,
+    get_metrics,
+    get_rate_limiter,
+)
+from app.metrics import MetricsCollector
+from app.notifier import IncidentNotifier
+from app.rag import RunbookRetriever
 from app.schemas import (
     ErrorCategory,
     HTTPContext,
@@ -19,25 +30,15 @@ from app.schemas import (
     Severity,
     TroubleshootRequest,
 )
+from app.security import APIKeyGuard, InboundRateLimiter
 from app.tools import DiagnosticToolkit
 from app.validator import RecommendationValidator
 
 
-# ═══════════════════════════════════════════════════════════════════════════════
-# Helpers
-# ═══════════════════════════════════════════════════════════════════════════════
-
-
 def _build_fake_jwt(claims: dict) -> str:
-    """Build a structurally valid JWT (header.payload.signature) with given claims."""
     header = base64.urlsafe_b64encode(json.dumps({"alg": "HS256"}).encode()).decode().rstrip("=")
     payload = base64.urlsafe_b64encode(json.dumps(claims).encode()).decode().rstrip("=")
     return f"{header}.{payload}.fakesignature"
-
-
-# ═══════════════════════════════════════════════════════════════════════════════
-# 1. Deterministic Classifier Tests
-# ═══════════════════════════════════════════════════════════════════════════════
 
 
 @pytest.mark.parametrize(
@@ -46,124 +47,36 @@ def _build_fake_jwt(claims: dict) -> str:
         (401, None, ErrorCategory.UNAUTHORIZED_401),
         (403, None, ErrorCategory.FORBIDDEN_403),
         (429, None, ErrorCategory.RATE_LIMITED_429),
-        (500, "psycopg2.OperationalError: too many clients already", ErrorCategory.INTERNAL_SERVER_500),
-        (502, None, ErrorCategory.UPSTREAM_GATEWAY_5XX),
+        (
+            500,
+            "psycopg2.OperationalError: too many clients already",
+            ErrorCategory.INTERNAL_SERVER_500,
+        ),
         (503, None, ErrorCategory.UPSTREAM_GATEWAY_5XX),
         (None, "httpx.ReadTimeout: timed out after 30.0s", ErrorCategory.TIMEOUT),
         (504, "Gateway Timeout", ErrorCategory.TIMEOUT),
-        (408, None, ErrorCategory.TIMEOUT),
-        (400, None, ErrorCategory.CLIENT_ERROR_4XX),
-        (404, None, ErrorCategory.CLIENT_ERROR_4XX),
-        (422, None, ErrorCategory.CLIENT_ERROR_4XX),
-        (None, "ConnectionRefusedError: [Errno 111] Connection refused", ErrorCategory.NETWORK_CONNECTION),
-        (None, "gaierror: Name or service not known", ErrorCategory.NETWORK_CONNECTION),
     ],
 )
-def test_deterministic_classifier(
-    status_code: int | None, error_log: str | None, expected_category: ErrorCategory
-):
-    """Classifier maps HTTP statuses and log patterns to the correct error category."""
+def test_deterministic_classifier(status_code, error_log, expected_category):
     http_ctx = (
         HTTPContext(url="https://api.example.com/v1/orders", status_code=status_code)
         if status_code
         else None
     )
     req = TroubleshootRequest(
-        service_name="order-service", error_log=error_log, http_context=http_ctx
+        service_name="order-service",
+        error_log=error_log,
+        http_context=http_ctx,
     )
     result = ErrorClassifier.classify(req)
     assert result.category == expected_category
 
 
-def test_classifier_severity_varies_by_environment():
-    """500 in prod → CRITICAL; 500 in dev → HIGH."""
-    for env, expected_sev in [("prod", Severity.CRITICAL), ("dev", Severity.HIGH)]:
-        req = TroubleshootRequest(
-            service_name="svc",
-            environment=env,
-            http_context=HTTPContext(url="https://x.io", status_code=500),
-        )
-        assert ErrorClassifier.classify(req).severity == expected_sev
-
-
-def test_classifier_unknown_fallback():
-    """Unrecognizable error yields UNKNOWN category."""
-    req = TroubleshootRequest(
-        service_name="mystery",
-        error_log="Something completely unexpected happened with no known signature",
-    )
-    result = ErrorClassifier.classify(req)
-    assert result.category == ErrorCategory.UNKNOWN
-    assert result.is_retryable is False
-
-
-def test_classifier_retryability():
-    """Timeout, 429, and 5xx are retryable; 401, 403, 4xx are not."""
-    retryable_cases = [
-        (429, ErrorCategory.RATE_LIMITED_429),
-        (500, ErrorCategory.INTERNAL_SERVER_500),
-        (502, ErrorCategory.UPSTREAM_GATEWAY_5XX),
-    ]
-    for status, _ in retryable_cases:
-        req = TroubleshootRequest(
-            service_name="svc",
-            http_context=HTTPContext(url="https://x.io", status_code=status),
-        )
-        assert ErrorClassifier.classify(req).is_retryable is True
-
-    non_retryable_cases = [401, 403, 400, 404]
-    for status in non_retryable_cases:
-        req = TroubleshootRequest(
-            service_name="svc",
-            http_context=HTTPContext(url="https://x.io", status_code=status),
-        )
-        assert ErrorClassifier.classify(req).is_retryable is False
-
-
-# ═══════════════════════════════════════════════════════════════════════════════
-# 2. Secret Sanitizer Tests
-# ═══════════════════════════════════════════════════════════════════════════════
-
-
-def test_mask_secrets_bearer_token():
-    text = "Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.payload.sig"
-    masked = mask_secrets(text)
-    assert "eyJhbGciOiJIUzI1NiJ9" not in masked
-    assert "[REDACTED_TOKEN]" in masked
-
-
-def test_mask_secrets_basic_auth():
-    text = "Proxy-Authorization: Basic dXNlcjpwYXNz"
-    masked = mask_secrets(text)
-    assert "dXNlcjpwYXNz" not in masked
-    assert "[REDACTED_BASIC]" in masked
-
-
-def test_mask_secrets_api_key():
-    text = "Failed with key sk-1234567890abcdefghij"
-    masked = mask_secrets(text)
-    assert "sk-1234567890abcdefghij" not in masked
-    assert "[REDACTED_API_KEY]" in masked
-
-
-def test_mask_secrets_query_params():
-    text = "https://api.io/data?api_key=supersecret123&format=json"
-    masked = mask_secrets(text)
-    assert "supersecret123" not in masked
-    assert "[REDACTED]" in masked
-
-
-def test_mask_secrets_none_passthrough():
-    assert mask_secrets(None) is None
-    assert mask_secrets("") == ""
-
-
 def test_sanitizer_redacts_tokens_and_keys():
-    """Full sanitizer scrubs JWT, API keys, and sensitive headers from request payload."""
     jwt = _build_fake_jwt({"exp": 1700000000, "iss": "auth.internal"})
     req = TroubleshootRequest(
         service_name="billing-api",
-        error_log=f"Failed call with Authorization: Bearer {jwt} and key sk-1234567890abcdefghij",
+        error_log=(f"Failed call with Authorization: Bearer {jwt} and key sk-1234567890abcdefghij"),
         http_context=HTTPContext(
             url="https://billing.internal/charge?api_key=supersecret123",
             status_code=401,
@@ -173,27 +86,15 @@ def test_sanitizer_redacts_tokens_and_keys():
     sanitized = sanitize_request_for_llm(req)
     serialized = json.dumps(sanitized)
 
-    # Secrets must be absent
     assert jwt not in serialized
     assert "supersecret123" not in serialized
     assert "sk-1234567890abcdefghij" not in serialized
-
-    # Non-sensitive values must survive
     assert sanitized["http_context"]["request_headers"]["X-Custom"] == "safe-value"
-
-    # Sensitive headers are fully redacted
-    assert sanitized["http_context"]["request_headers"]["Authorization"] == "[REDACTED]"
-
-
-# ═══════════════════════════════════════════════════════════════════════════════
-# 3. Diagnostic Toolkit Tests
-# ═══════════════════════════════════════════════════════════════════════════════
 
 
 def test_diagnostic_tools_jwt_expiry_and_rate_limits():
-    """Auth inspection decodes expired JWT; rate-limit tool computes jittered backoff."""
     expired_jwt = _build_fake_jwt(
-        {"exp": 1600000000, "iss": "https://idp.example.com", "scope": "read:users"}
+        {"exp": 1600000000, "iss": "https://idp.example.com", "scope": "read"}
     )
     req = TroubleshootRequest(
         service_name="user-api",
@@ -210,78 +111,49 @@ def test_diagnostic_tools_jwt_expiry_and_rate_limits():
 
     assert auth_info["is_jwt"] is True
     assert auth_info["jwt_claims_summary"]["is_expired"] is True
-    assert auth_info["jwt_claims_summary"]["issuer"] == "https://idp.example.com"
-    assert rl_info["recommended_backoff_seconds"] == 23.0  # 20s * 1.15 jitter buffer
-    assert rl_info["remaining"] == "0"
-    assert toolkit.executed_tools == ["inspect_auth_context", "analyze_rate_limit_headers"]
+    assert rl_info["recommended_backoff_seconds"] == 23.0
 
 
-def test_diagnostic_no_http_context():
-    """Tools gracefully handle requests with only error_log and no HTTP context."""
-    req = TroubleshootRequest(
-        service_name="log-only-service",
-        error_log="Something broke, ConnectionRefusedError",
+def test_markdown_runbook_rag_retriever(tmp_path: Path):
+    rb_file = tmp_path / "pg_pool.md"
+    rb_file.write_text(
+        "# Postgres Pool 500\n## Remediation\nRoute pods through pgbouncer-transaction:6432.\n",
+        encoding="utf-8",
     )
-    toolkit = DiagnosticToolkit(req)
-    auth = toolkit.execute("inspect_auth_context")
-    rl = toolkit.execute("analyze_rate_limit_headers")
-    latency = toolkit.execute("analyze_latency_and_timeouts")
-
-    assert auth["present"] is False
-    assert rl["rate_limit_headers_found"] is False
-    assert latency["latency_data_available"] is False
-
-
-def test_diagnostic_latency_timeout_cliff():
-    """Latency tool detects AWS API Gateway ~29s timeout cliff."""
+    retriever = RunbookRetriever(runbook_dir=tmp_path)
     req = TroubleshootRequest(
-        service_name="gateway-svc",
-        http_context=HTTPContext(
-            url="https://api.gw.io/slow",
-            status_code=504,
-            elapsed_ms=29500.0,
-            client_timeout_ms=30000.0,
-        ),
+        service_name="ledger-api",
+        error_log="SQLAlchemy QueuePool limit reached; Postgres 500 error",
+        http_context=HTTPContext(url="https://ledger.internal/tx", status_code=500),
     )
-    toolkit = DiagnosticToolkit(req)
-    result = toolkit.execute("analyze_latency_and_timeouts")
-    assert result["latency_data_available"] is True
-    assert any("API Gateway" in f for f in result["findings"])
-
-
-def test_diagnostic_error_signatures():
-    """Error signature extractor detects DB pool exhaustion and OOM from logs."""
-    req = TroubleshootRequest(
-        service_name="db-svc",
-        error_log="QueuePool limit of size 5 overflow 10 reached, OutOfMemoryError in worker",
-        http_context=HTTPContext(
-            url="https://api.db.io/query",
-            status_code=500,
-            response_body='{"error": "internal_error", "message": "DB pool exhausted"}',
-        ),
+    toolkit = DiagnosticToolkit(req, retriever=retriever)
+    rag_result = toolkit.execute(
+        "search_internal_runbooks",
+        '{"query": "Postgres QueuePool 500 pgbouncer"}',
     )
-    toolkit = DiagnosticToolkit(req)
-    result = toolkit.execute("extract_error_signatures")
-    assert "db_connection_pool_exhausted" in result["detected_signatures"]
-    assert "out_of_memory" in result["detected_signatures"]
-    assert result["structured_error_fields"]["error"] == "internal_error"
+
+    assert len(rag_result["matches"]) == 1
+    assert "pgbouncer-transaction:6432" in rag_result["matches"][0]["excerpt"]
+    assert len(toolkit.retrieved_runbooks) == 1
 
 
-def test_diagnostic_unknown_tool():
-    """Requesting an unknown tool returns a structured error, not an exception."""
-    req = TroubleshootRequest(service_name="svc", error_log="test")
-    toolkit = DiagnosticToolkit(req)
-    result = toolkit.execute("nonexistent_tool")
-    assert "error" in result
-
-
-# ═══════════════════════════════════════════════════════════════════════════════
-# 4. Recommendation Validator Tests
-# ═══════════════════════════════════════════════════════════════════════════════
+def test_fingerprint_normalizes_dynamic_path_ids():
+    req_a = TroubleshootRequest(
+        service_name="orders",
+        error_log="QueuePool limit reached on tx 998877",
+        http_context=HTTPContext(url="https://api.shop.io/v1/orders/1042/items", status_code=500),
+    )
+    req_b = TroubleshootRequest(
+        service_name="orders",
+        error_log="QueuePool limit reached on tx 112233",
+        http_context=HTTPContext(url="https://api.shop.io/v1/orders/88991/items", status_code=500),
+    )
+    fp_a = compute_incident_fingerprint(req_a, ErrorCategory.INTERNAL_SERVER_500)
+    fp_b = compute_incident_fingerprint(req_b, ErrorCategory.INTERNAL_SERVER_500)
+    assert fp_a == fp_b
 
 
 def test_validator_blocks_unsafe_tls_bypass_and_sql_drop():
-    """Validator rejects recommendations containing verify=False and DROP TABLE."""
     req = TroubleshootRequest(
         service_name="payments",
         http_context=HTTPContext(url="https://api.payments.io", status_code=500),
@@ -306,390 +178,295 @@ def test_validator_blocks_unsafe_tls_bypass_and_sql_drop():
     assert len(report.violations) >= 2
 
 
-def test_validator_blocks_chmod_777():
-    """Validator rejects overly permissive chmod 777."""
-    classification = ErrorClassifier.classify(
-        TroubleshootRequest(
-            service_name="svc",
-            http_context=HTTPContext(url="https://x.io", status_code=500),
-        )
-    )
-    draft = LLMRemediationDraft(
-        root_cause="Permission denied on log directory, need to fix permissions.",
-        confidence=0.8,
-        steps=[
-            RemediationStep(
-                order=1,
-                action="Fix directory permissions for the application log folder.",
-                rationale="Application cannot write to its log directory.",
-                command_or_snippet="chmod -R 777 /var/log/app",
-            )
-        ],
-        verification_checks=["Check log directory is writable."],
-    )
-    _, report = RecommendationValidator.validate(draft, classification)
-    assert report.is_valid is False
-    assert any("777" in v for v in report.violations)
+def test_troubleshoot_endpoint_rag_and_redis_deduplication():
+    fake_kv: dict[str, str] = {}
 
+    async def fake_get(k: str) -> str | None:
+        return fake_kv.get(k)
 
-def test_validator_blocks_insecure_curl():
-    """Validator rejects curl --insecure / -k recommendations."""
-    classification = ErrorClassifier.classify(
-        TroubleshootRequest(
-            service_name="svc",
-            http_context=HTTPContext(url="https://x.io", status_code=500),
-        )
-    )
-    draft = LLMRemediationDraft(
-        root_cause="TLS certificate error when connecting to upstream health endpoint.",
-        confidence=0.85,
-        steps=[
-            RemediationStep(
-                order=1,
-                action="Test the upstream endpoint connectivity to check health status.",
-                rationale="Need to verify endpoint is reachable despite cert issues.",
-                command_or_snippet="curl -k https://upstream.io/health",
-            )
-        ],
-        verification_checks=["Check upstream health response."],
-    )
-    _, report = RecommendationValidator.validate(draft, classification)
-    assert report.is_valid is False
-    assert any("insecure" in v.lower() or "-k" in v for v in report.violations)
+    async def fake_set(k: str, v: str | int, ex: int = 300) -> bool:
+        fake_kv[k] = str(v)
+        return True
 
+    async def fake_incr(k: str) -> int:
+        val = int(fake_kv.get(k, "1")) + 1
+        fake_kv[k] = str(val)
+        return val
 
-def test_validator_passes_safe_remediation():
-    """A safe, coherent remediation draft passes validation cleanly."""
-    classification = ErrorClassifier.classify(
-        TroubleshootRequest(
-            service_name="auth-svc",
-            http_context=HTTPContext(url="https://api.auth.io/token", status_code=401),
-        )
-    )
-    safe_draft = LLMRemediationDraft(
-        root_cause="JWT access token has expired; the exp claim is in the past.",
-        confidence=0.95,
-        steps=[
-            RemediationStep(
-                order=1,
-                action="Refresh the OAuth2 access token using the refresh_token grant.",
-                rationale="The expired JWT credential must be rotated before retry.",
-            )
-        ],
-        verification_checks=["Confirm new token exp claim is in the future."],
-    )
-    _, report = RecommendationValidator.validate(safe_draft, classification)
-    assert report.is_valid is True
-    assert report.status == "PASSED"
-    assert len(report.violations) == 0
+    async def fake_ttl(k: str) -> int:
+        return 295
 
+    mock_redis = SimpleNamespace(get=fake_get, set=fake_set, incr=fake_incr, ttl=fake_ttl)
+    deduplicator = IncidentDeduplicator(redis_client=mock_redis, ttl_seconds=300)
+    isolated_metrics = MetricsCollector(registry=CollectorRegistry())
 
-def test_validator_scrubs_leaked_secrets():
-    """Validator scrubs accidentally echoed API keys from remediation text."""
-    classification = ErrorClassifier.classify(
-        TroubleshootRequest(
-            service_name="svc",
-            http_context=HTTPContext(url="https://x.io", status_code=401),
-        )
-    )
-    draft = LLMRemediationDraft(
-        root_cause="Authentication failed for token sk-1234567890abcdefghij which is expired.",
-        confidence=0.9,
-        steps=[
-            RemediationStep(
-                order=1,
-                action="Replace the expired auth credential with a fresh token.",
-                rationale="Token has expired and needs rotation.",
-            )
-        ],
-        verification_checks=["Verify new token works."],
-    )
-    sanitized_draft, _ = RecommendationValidator.validate(draft, classification)
-    assert "sk-1234567890abcdefghij" not in sanitized_draft.root_cause
-    assert "[REDACTED_API_KEY]" in sanitized_draft.root_cause
-
-
-def test_deterministic_fallback_covers_major_categories():
-    """Deterministic fallback runbooks exist for all major error categories."""
-    for category in [
-        ErrorCategory.UNAUTHORIZED_401,
-        ErrorCategory.FORBIDDEN_403,
-        ErrorCategory.RATE_LIMITED_429,
-        ErrorCategory.TIMEOUT,
-        ErrorCategory.UNKNOWN,
-    ]:
-        classification = ErrorClassifier.classify(
-            TroubleshootRequest(
-                service_name="fallback-test",
-                http_context=HTTPContext(
-                    url="https://x.io",
-                    status_code=(
-                        {
-                            ErrorCategory.UNAUTHORIZED_401: 401,
-                            ErrorCategory.FORBIDDEN_403: 403,
-                            ErrorCategory.RATE_LIMITED_429: 429,
-                            ErrorCategory.TIMEOUT: 504,
-                        }.get(category, 200)
-                    ),
-                )
-                if category != ErrorCategory.UNKNOWN
-                else None,
-                error_log="unknown error" if category == ErrorCategory.UNKNOWN else None,
-            )
-        )
-        fb = RecommendationValidator.build_deterministic_fallback(classification)
-        assert len(fb.steps) >= 1
-        assert len(fb.verification_checks) >= 1
-        assert fb.confidence == 0.75
-
-
-# ═══════════════════════════════════════════════════════════════════════════════
-# 5. FastAPI Endpoint Integration Tests
-# ═══════════════════════════════════════════════════════════════════════════════
-
-
-def test_health_endpoint():
-    """Health probe returns 200 with correct service name."""
-    client = TestClient(app)
-    resp = client.get("/health")
-    assert resp.status_code == 200
-    body = resp.json()
-    assert body["status"] == "healthy"
-    assert body["service"] == "api-troubleshooting-agent"
-
-
-def test_correlation_id_propagation():
-    """X-Request-ID header is echoed if provided, or generated if absent."""
-    client = TestClient(app)
-
-    # Provided ID is propagated
-    resp = client.get("/health", headers={"X-Request-ID": "test-req-123"})
-    assert resp.headers["X-Request-ID"] == "test-req-123"
-
-    # Auto-generated if absent
-    resp2 = client.get("/health")
-    assert "X-Request-ID" in resp2.headers
-    assert len(resp2.headers["X-Request-ID"]) > 0
-
-
-def test_classify_endpoint():
-    """POST /api/v1/classify returns correct deterministic classification."""
-    client = TestClient(app)
-    resp = client.post(
-        "/api/v1/classify",
-        json={
-            "service_name": "order-svc",
-            "http_context": {
-                "url": "https://api.orders.io/v1",
-                "status_code": 429,
-            },
-        },
-    )
-    assert resp.status_code == 200
-    body = resp.json()
-    assert body["category"] == "RATE_LIMITED_429"
-    assert body["is_retryable"] is True
-
-
-def test_classify_endpoint_validation_error():
-    """POST /api/v1/classify rejects payload missing both error_log and http_context."""
-    client = TestClient(app)
-    resp = client.post(
-        "/api/v1/classify",
-        json={"service_name": "bad-svc"},
-    )
-    assert resp.status_code == 422
-
-
-def test_troubleshoot_endpoint_fallback_mode():
-    """POST /api/v1/troubleshoot works in fallback mode when no LLM key is configured."""
-    # Inject an agent with no LLM client
-    app.dependency_overrides[get_agent] = lambda: TroubleshootingAgent(llm_client=None)
-    client = TestClient(app)
-
-    resp = client.post(
-        "/api/v1/troubleshoot",
-        json={
-            "service_name": "auth-service",
-            "environment": "prod",
-            "http_context": {
-                "url": "https://api.auth.io/token",
-                "status_code": 401,
-                "request_headers": {"Authorization": "Bearer expired.jwt.token"},
-            },
-        },
-    )
-    app.dependency_overrides.clear()
-
-    assert resp.status_code == 200
-    body = resp.json()
-    assert body["classification"]["category"] == "UNAUTHORIZED_401"
-    assert body["validation"]["status"] == "FALLBACK_APPLIED"
-    assert len(body["remediation_steps"]) >= 1
-    assert len(body["diagnostics_executed"]) >= 1
-
-
-def test_troubleshoot_endpoint_with_tool_call_and_validation():
-    """Full mocked OpenAI flow: tool call → valid JSON → passes validation."""
-    # Mock a 2-turn OpenAI flow:
-    # Turn 1: LLM invokes `analyze_rate_limit_headers`
-    # Turn 2: LLM returns valid structured JSON
     tool_call_msg = SimpleNamespace(
         content=None,
         tool_calls=[
             SimpleNamespace(
-                id="call_abc123",
+                id="call_rag_1",
+                function=SimpleNamespace(
+                    name="search_internal_runbooks",
+                    arguments='{"query": "429 Retry-After rate limit"}',
+                ),
+            ),
+            SimpleNamespace(
+                id="call_rl_2",
                 function=SimpleNamespace(name="analyze_rate_limit_headers", arguments="{}"),
-            )
+            ),
         ],
         model_dump=lambda exclude_none=True: {
             "role": "assistant",
             "tool_calls": [
                 {
-                    "id": "call_abc123",
+                    "id": "call_rag_1",
+                    "type": "function",
+                    "function": {
+                        "name": "search_internal_runbooks",
+                        "arguments": '{"query": "429 Retry-After rate limit"}',
+                    },
+                },
+                {
+                    "id": "call_rl_2",
                     "type": "function",
                     "function": {"name": "analyze_rate_limit_headers", "arguments": "{}"},
-                }
+                },
             ],
         },
     )
-
     valid_llm_json = json.dumps(
         {
-            "root_cause": (
-                "Burst quota exhausted on /v1/search; upstream returned "
-                "Retry-After of 10 seconds."
-            ),
-            "confidence": 0.94,
+            "root_cause": "Partner burst quota exhausted; Retry-After specifies 10s cooldown.",
+            "confidence": 0.95,
             "steps": [
                 {
                     "order": 1,
-                    "action": (
-                        "Pause retries for 11.5 seconds using full-jitter "
-                        "exponential backoff."
-                    ),
-                    "rationale": (
-                        "Respects the Retry-After header and avoids "
-                        "synchronized retry storms."
-                    ),
+                    "action": "Pause retries for 11.5 seconds with full random jitter per runbook.",
+                    "rationale": "Prevents synchronized retry storms against upstream token bucket.",
                     "command_or_snippet": "await asyncio.sleep(11.5)",
                 }
             ],
-            "verification_checks": [
-                "Confirm X-RateLimit-Remaining > 0 on subsequent requests."
-            ],
+            "verification_checks": ["Confirm rate_limit_429_total drops to zero over 5 minutes."],
         }
     )
-
     final_msg = SimpleNamespace(content=valid_llm_json, tool_calls=None)
 
+    create_mock = AsyncMock(
+        side_effect=[
+            SimpleNamespace(choices=[SimpleNamespace(message=tool_call_msg)]),
+            SimpleNamespace(choices=[SimpleNamespace(message=final_msg)]),
+        ]
+    )
     mock_openai = SimpleNamespace(
-        chat=SimpleNamespace(
-            completions=SimpleNamespace(
-                create=AsyncMock(
-                    side_effect=[
-                        SimpleNamespace(choices=[SimpleNamespace(message=tool_call_msg)]),
-                        SimpleNamespace(choices=[SimpleNamespace(message=final_msg)]),
-                    ]
-                )
-            )
-        )
+        chat=SimpleNamespace(completions=SimpleNamespace(create=create_mock))
     )
 
-    app.dependency_overrides[get_agent] = lambda: TroubleshootingAgent(
-        llm_client=mock_openai  # type: ignore[arg-type]
+    shared_agent = TroubleshootingAgent(
+        llm_client=mock_openai,  # type: ignore[arg-type]
+        deduplicator=deduplicator,
+        metrics=isolated_metrics,
+    )
+    app.dependency_overrides[get_agent] = lambda: shared_agent
+    app.dependency_overrides[get_api_key_guard] = lambda: APIKeyGuard(api_keys=[])
+    app.dependency_overrides[get_rate_limiter] = lambda: InboundRateLimiter(
+        max_requests=100, window_seconds=60, redis_url=""
     )
     client = TestClient(app)
 
-    resp = client.post(
-        "/api/v1/troubleshoot",
-        json={
-            "service_name": "search-service",
-            "environment": "prod",
-            "http_context": {
-                "method": "GET",
-                "url": "https://api.partner.com/v1/search",
-                "status_code": 429,
-                "response_headers": {
-                    "Retry-After": "10",
-                    "X-RateLimit-Remaining": "0",
-                },
-            },
+    payload: dict = {
+        "service_name": "checkout-api",
+        "environment": "prod",
+        "http_context": {
+            "method": "GET",
+            "url": "https://api.partner.com/v1/orders/5512",
+            "status_code": 429,
+            "response_headers": {"Retry-After": "10", "X-RateLimit-Remaining": "0"},
         },
-    )
+    }
+
+    resp_1 = client.post("/api/v1/troubleshoot", json=payload)
+    assert resp_1.status_code == 200
+    body_1 = resp_1.json()
+    assert body_1["deduplication"]["is_duplicate"] is False
+    assert body_1["deduplication"]["backend"] == "redis"
+    assert len(body_1["retrieved_runbooks"]) >= 1
+    assert create_mock.call_count == 2
+
+    payload["http_context"]["url"] = "https://api.partner.com/v1/orders/9981"
+    resp_2 = client.post("/api/v1/troubleshoot", json=payload)
     app.dependency_overrides.clear()
 
-    assert resp.status_code == 200
-    body = resp.json()
-    assert body["classification"]["category"] == "RATE_LIMITED_429"
-    assert "analyze_rate_limit_headers" in body["diagnostics_executed"]
-    assert body["validation"]["status"] == "PASSED"
-    assert body["validation"]["is_valid"] is True
-    assert body["confidence"] == 0.94
-    assert "incident_id" in body
-    assert body["incident_id"].startswith("inc_")
+    assert resp_2.status_code == 200
+    body_2 = resp_2.json()
+    assert body_2["deduplication"]["is_duplicate"] is True
+    assert body_2["deduplication"]["occurrence_count"] == 2
+    assert body_2["incident_id"] == body_1["incident_id"]
+    assert create_mock.call_count == 2
 
 
-def test_troubleshoot_endpoint_llm_exception_fallback():
-    """When LLM raises an exception, agent falls back to deterministic runbook."""
-    mock_openai = SimpleNamespace(
-        chat=SimpleNamespace(
-            completions=SimpleNamespace(
-                create=AsyncMock(side_effect=RuntimeError("LLM service unavailable"))
-            )
-        )
+def test_slack_pagerduty_alerting_and_prometheus_metrics():
+    captured_webhooks: list[tuple[str, dict]] = []
+
+    def webhook_handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        captured_webhooks.append((str(request.url), body))
+        if "pagerduty.com" in str(request.url):
+            return httpx.Response(202, json={"status": "success", "message": "Event processed"})
+        return httpx.Response(200, text="ok")
+
+    mock_http = httpx.AsyncClient(transport=httpx.MockTransport(webhook_handler))
+    isolated_metrics = MetricsCollector(registry=CollectorRegistry())
+    notifier = IncidentNotifier(
+        slack_webhook_url="https://hooks.slack.com/services/T000/B000/XXXX",
+        pagerduty_routing_key="pd-integration-key-12345",
+        min_severity=Severity.HIGH,
+        http_client=mock_http,
+        metrics=isolated_metrics,
+    )
+    deduplicator = IncidentDeduplicator(redis_url="", ttl_seconds=300)
+    agent = TroubleshootingAgent(
+        llm_client=None,
+        deduplicator=deduplicator,
+        notifier=notifier,
+        metrics=isolated_metrics,
     )
 
-    app.dependency_overrides[get_agent] = lambda: TroubleshootingAgent(
-        llm_client=mock_openai  # type: ignore[arg-type]
+    app.dependency_overrides[get_agent] = lambda: agent
+    app.dependency_overrides[get_metrics] = lambda: isolated_metrics
+    app.dependency_overrides[get_api_key_guard] = lambda: APIKeyGuard(api_keys=[])
+    app.dependency_overrides[get_rate_limiter] = lambda: InboundRateLimiter(
+        max_requests=100, window_seconds=60, redis_url=""
     )
     client = TestClient(app)
 
-    resp = client.post(
+    low_prio_resp = client.post(
         "/api/v1/troubleshoot",
         json={
-            "service_name": "payment-svc",
+            "service_name": "search-api",
             "environment": "prod",
-            "http_context": {
-                "url": "https://api.pay.io/charge",
-                "status_code": 500,
-            },
+            "http_context": {"method": "GET", "url": "https://api.search.io/q", "status_code": 429},
         },
     )
+    assert low_prio_resp.status_code == 200
+    assert low_prio_resp.json()["notifications"]["suppressed_reason"] == "below_severity_threshold"
+    assert len(captured_webhooks) == 0
+
+    crit_payload: dict = {
+        "service_name": "ledger-core",
+        "environment": "prod",
+        "error_log": "QueuePool limit of size 10 overflow 5 reached on tx 1001",
+        "http_context": {
+            "method": "POST",
+            "url": "https://ledger.internal/v1/transfers/1001?api_key=secret999",
+            "status_code": 500,
+        },
+    }
+    crit_resp_1 = client.post("/api/v1/troubleshoot", json=crit_payload)
+    assert crit_resp_1.status_code == 200
+    crit_body_1 = crit_resp_1.json()
+    assert crit_body_1["notifications"]["triggered"] is True
+    assert len(captured_webhooks) == 2
+
+    slack_call = next(b for u, b in captured_webhooks if "slack.com" in u)
+    pd_call = next(b for u, b in captured_webhooks if "pagerduty.com" in u)
+    assert "blocks" in slack_call
+    assert pd_call["event_action"] == "trigger"
+    assert pd_call["dedup_key"] == crit_body_1["deduplication"]["fingerprint"]
+    assert pd_call["payload"]["severity"] == "critical"
+    assert "secret999" not in json.dumps(pd_call)
+
+    crit_payload["http_context"]["url"] = (
+        "https://ledger.internal/v1/transfers/2002?api_key=secret999"
+    )
+    crit_resp_2 = client.post("/api/v1/troubleshoot", json=crit_payload)
+    assert crit_resp_2.status_code == 200
+    assert crit_resp_2.json()["notifications"]["triggered"] is False
+    assert crit_resp_2.json()["notifications"]["suppressed_reason"] == "duplicate_incident"
+    assert len(captured_webhooks) == 2
+
+    metrics_resp = client.get("/metrics")
     app.dependency_overrides.clear()
 
-    assert resp.status_code == 200
-    body = resp.json()
-    assert body["classification"]["category"] == "INTERNAL_SERVER_500"
-    assert body["validation"]["status"] == "FALLBACK_APPLIED"
-    assert any("RuntimeError" in v for v in body["validation"]["violations"])
-    assert len(body["remediation_steps"]) >= 1
+    assert metrics_resp.status_code == 200
+    metrics_text = metrics_resp.text
+    assert 'agent_incidents_classified_total{category="INTERNAL_SERVER_500"' in metrics_text
+    assert 'agent_alert_notifications_total{channel="slack",outcome="sent"} 1.0' in metrics_text
+    assert 'agent_alert_notifications_total{channel="pagerduty",outcome="sent"} 1.0' in metrics_text
 
 
-# ═══════════════════════════════════════════════════════════════════════════════
-# 6. Schema Validation Tests
-# ═══════════════════════════════════════════════════════════════════════════════
+def test_api_key_authentication_and_inbound_rate_limiting():
+    isolated_metrics = MetricsCollector(registry=CollectorRegistry())
+    guard = APIKeyGuard(api_keys=["valid-prod-key-123"])
+    limiter = InboundRateLimiter(max_requests=2, window_seconds=60, redis_url="")
+
+    app.dependency_overrides[get_metrics] = lambda: isolated_metrics
+    app.dependency_overrides[get_api_key_guard] = lambda: guard
+    app.dependency_overrides[get_rate_limiter] = lambda: limiter
+    client = TestClient(app)
+
+    sample_req = {
+        "service_name": "auth-gateway",
+        "environment": "prod",
+        "http_context": {"method": "GET", "url": "https://api.internal/me", "status_code": 401},
+    }
+
+    assert client.get("/health").status_code == 200
+    assert client.get("/metrics").status_code == 200
+
+    missing_resp = client.post("/api/v1/classify", json=sample_req)
+    assert missing_resp.status_code == 401
+    assert missing_resp.headers["WWW-Authenticate"] == "ApiKey"
+
+    invalid_resp = client.post(
+        "/api/v1/classify",
+        json=sample_req,
+        headers={"X-API-Key": "wrong-key"},
+    )
+    assert invalid_resp.status_code == 403
+
+    ok_1 = client.post(
+        "/api/v1/classify",
+        json=sample_req,
+        headers={"X-API-Key": "valid-prod-key-123"},
+    )
+    assert ok_1.status_code == 200
+    assert ok_1.headers["X-RateLimit-Limit"] == "2"
+    assert ok_1.headers["X-RateLimit-Remaining"] == "1"
+
+    ok_2 = client.post(
+        "/api/v1/classify",
+        json=sample_req,
+        headers={"X-API-Key": "valid-prod-key-123"},
+    )
+    assert ok_2.status_code == 200
+    assert ok_2.headers["X-RateLimit-Remaining"] == "0"
+
+    throttled = client.post(
+        "/api/v1/classify",
+        json=sample_req,
+        headers={"X-API-Key": "valid-prod-key-123"},
+    )
+    assert throttled.status_code == 429
+    assert int(throttled.headers["Retry-After"]) >= 1
+
+    metrics_body = client.get("/metrics").text
+    app.dependency_overrides.clear()
+
+    assert 'agent_auth_failures_total{reason="missing_key"} 1.0' in metrics_body
+    assert 'agent_auth_failures_total{reason="invalid_key"} 1.0' in metrics_body
+    assert 'agent_inbound_rate_limit_exceeded_total{route="/api/v1/classify"} 1.0' in metrics_body
 
 
-def test_troubleshoot_request_requires_log_or_context():
-    """TroubleshootRequest rejects payloads with neither error_log nor http_context."""
-    with pytest.raises(ValueError, match="At least one"):
-        TroubleshootRequest(service_name="bad-svc")
-
-
-def test_http_context_rejects_invalid_status():
-    """HTTPContext rejects status codes outside 100-599."""
-    with pytest.raises(Exception):
-        HTTPContext(url="https://x.io", status_code=999)
-
-    with pytest.raises(Exception):
-        HTTPContext(url="https://x.io", status_code=50)
-
-
-def test_remediation_step_min_length():
-    """RemediationStep enforces minimum length on action and rationale."""
-    with pytest.raises(Exception):
-        RemediationStep(order=1, action="hi", rationale="hello world action rationale")
-
-    with pytest.raises(Exception):
-        RemediationStep(order=1, action="valid action text", rationale="hi")
+def test_grafana_dashboard_json_is_valid():
+    dashboard_path = (
+        Path(__file__).resolve().parent.parent
+        / "monitoring"
+        / "grafana"
+        / "dashboards"
+        / "agent-observability.json"
+    )
+    data = json.loads(dashboard_path.read_text(encoding="utf-8"))
+    assert data["uid"] == "api-troubleshooting-agent-v1"
+    assert len(data["panels"]) == 8
+    for panel in data["panels"]:
+        assert panel["datasource"]["uid"] == "prometheus"

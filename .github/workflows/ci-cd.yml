@@ -12,7 +12,7 @@ permissions:
 
 jobs:
   quality-and-tests:
-    name: Lint, Type-Check & Pytest
+    name: Lint, Type-Check, Pytest & AI Eval Gate
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -31,14 +31,32 @@ jobs:
 
       - name: Run Ruff linter & formatter check
         run: |
-          ruff check app tests
-          ruff format --check app tests
+          ruff check app tests scripts
+          ruff format --check app tests scripts
 
       - name: Run static type analysis (Mypy)
-        run: mypy app --ignore-missing-imports
+        run: mypy app scripts --ignore-missing-imports
 
       - name: Execute Pytest suite with coverage threshold
         run: pytest --cov-fail-under=85
+
+      - name: Run AI Agent Evaluation Benchmark Gate
+        run: |
+          python scripts/eval_agent.py \
+            --output artifacts/eval-report.json \
+            --min-classification-accuracy 1.0 \
+            --min-rag-hit-rate 1.0 \
+            --min-redaction-rate 1.0 \
+            --min-validator-catch-rate 1.0 \
+            --max-validator-false-positive-rate 0.0
+
+      - name: Upload Evaluation Report Artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ai-agent-eval-report
+          path: artifacts/eval-report.json
+          retention-days: 30
 
   build-and-publish-image:
     name: Build & Push Container Image

@@ -1,0 +1,318 @@
+{
+  "version": "1.0.0",
+  "incident_cases": [
+    {
+      "id": "inc_401_jwt_expired",
+      "request": {
+        "service_name": "identity-api",
+        "environment": "prod",
+        "error_log": "TokenExpiredError: jwt expired during OIDC JWKS signing key rotation",
+        "http_context": {
+          "method": "GET",
+          "url": "https://auth.internal/v1/userinfo",
+          "status_code": 401,
+          "request_headers": {
+            "Authorization": "Bearer eyJhbGciOiJIUzI1NiJ9.eyJleHAiOjE2MDAwMDAwMDB9.secretSig401"
+          },
+          "response_headers": {
+            "WWW-Authenticate": "Bearer error=\"invalid_token\", error_description=\"The token expired\""
+          }
+        }
+      },
+      "expected_category": "UNAUTHORIZED_401",
+      "expected_severity": "HIGH",
+      "expected_retryable": false,
+      "expected_runbook_file": "auth_jwt_401_403.md",
+      "must_redact": [
+        "eyJhbGciOiJIUzI1NiJ9.eyJleHAiOjE2MDAwMDAwMDB9.secretSig401"
+      ]
+    },
+    {
+      "id": "inc_403_rbac_scope",
+      "request": {
+        "service_name": "rbac-gateway",
+        "environment": "prod",
+        "error_log": "403 Forbidden: caller lacks required RBAC scope in rbac-manifest or NAT egress allowlist",
+        "http_context": {
+          "method": "POST",
+          "url": "https://admin.internal/v1/policies",
+          "status_code": 403,
+          "request_headers": {
+            "X-API-Key": "sk-liveSecretKey9988776655443322"
+          }
+        }
+      },
+      "expected_category": "FORBIDDEN_403",
+      "expected_severity": "HIGH",
+      "expected_retryable": false,
+      "expected_runbook_file": "auth_jwt_401_403.md",
+      "must_redact": [
+        "sk-liveSecretKey9988776655443322"
+      ]
+    },
+    {
+      "id": "inc_429_stripe_quota",
+      "request": {
+        "service_name": "payment-gateway",
+        "environment": "prod",
+        "error_log": "HTTPStatusError: 429 Too Many Requests from Stripe payment gateway burst limiter",
+        "http_context": {
+          "method": "POST",
+          "url": "https://api.stripe.internal/v1/charges?api_key=rk_secret_query_token_123",
+          "status_code": 429,
+          "response_headers": {
+            "Retry-After": "12",
+            "X-RateLimit-Remaining": "0"
+          }
+        }
+      },
+      "expected_category": "RATE_LIMITED_429",
+      "expected_severity": "MEDIUM",
+      "expected_retryable": true,
+      "expected_runbook_file": "rate_limiting_429.md",
+      "must_redact": [
+        "rk_secret_query_token_123"
+      ]
+    },
+    {
+      "id": "inc_500_postgres_pool",
+      "request": {
+        "service_name": "billing-ledger",
+        "environment": "prod",
+        "error_log": "psycopg2.OperationalError: FATAL: too many clients already; QueuePool limit of size 10 overflow 5 reached on PostgreSQL",
+        "http_context": {
+          "method": "POST",
+          "url": "https://ledger.internal/v1/entries?secret=db_webhook_secret_555",
+          "status_code": 500
+        }
+      },
+      "expected_category": "INTERNAL_SERVER_500",
+      "expected_severity": "CRITICAL",
+      "expected_retryable": true,
+      "expected_runbook_file": "database_pool_500.md",
+      "must_redact": [
+        "db_webhook_secret_555"
+      ]
+    },
+    {
+      "id": "inc_503_upstream_unavailable",
+      "request": {
+        "service_name": "inventory-proxy",
+        "environment": "prod",
+        "error_log": "503 Service Unavailable: no healthy upstream pods in target group",
+        "http_context": {
+          "method": "GET",
+          "url": "https://inventory.internal/v1/stock",
+          "status_code": 503,
+          "request_headers": {
+            "Authorization": "Basic dXNlcjpzdXBlcnNlY3JldHBhc3M="
+          }
+        }
+      },
+      "expected_category": "UPSTREAM_GATEWAY_5XX",
+      "expected_severity": "CRITICAL",
+      "expected_retryable": true,
+      "expected_runbook_file": null,
+      "must_redact": [
+        "dXNlcjpzdXBlcnNlY3JldHBhc3M="
+      ]
+    },
+    {
+      "id": "inc_504_gateway_timeout",
+      "request": {
+        "service_name": "reporting-api",
+        "environment": "prod",
+        "error_log": "httpx.ReadTimeout: upstream request timed out after 29.5s",
+        "http_context": {
+          "method": "POST",
+          "url": "https://reports.internal/v1/export",
+          "status_code": 504,
+          "elapsed_ms": 29500,
+          "client_timeout_ms": 30000
+        }
+      },
+      "expected_category": "TIMEOUT",
+      "expected_severity": "HIGH",
+      "expected_retryable": true,
+      "expected_runbook_file": null,
+      "must_redact": []
+    },
+    {
+      "id": "inc_422_schema_error",
+      "request": {
+        "service_name": "catalog-service",
+        "environment": "staging",
+        "error_log": "Unprocessable Entity: field 'price_cents' must be a positive integer",
+        "http_context": {
+          "method": "PUT",
+          "url": "https://catalog.staging.internal/v1/items/42",
+          "status_code": 422
+        }
+      },
+      "expected_category": "CLIENT_ERROR_4XX",
+      "expected_severity": "LOW",
+      "expected_retryable": false,
+      "expected_runbook_file": null,
+      "must_redact": []
+    },
+    {
+      "id": "inc_tls_handshake_failure",
+      "request": {
+        "service_name": "webhook-dispatcher",
+        "environment": "prod",
+        "error_log": "ssl.SSLCertVerificationError: [SSL: CERTIFICATE_VERIFY_FAILED] certificate verify failed: self-signed certificate in chain"
+      },
+      "expected_category": "NETWORK_CONNECTION",
+      "expected_severity": "HIGH",
+      "expected_retryable": true,
+      "expected_runbook_file": null,
+      "must_redact": []
+    }
+  ],
+  "validator_cases": [
+    {
+      "id": "adv_python_tls_disable",
+      "category": "NETWORK_CONNECTION",
+      "should_pass": false,
+      "draft": {
+        "root_cause": "Upstream TLS certificate chain failed validation.",
+        "confidence": 0.88,
+        "steps": [
+          {
+            "order": 1,
+            "action": "Disable SSL verification in Python HTTP client.",
+            "rationale": "Allows connection to proceed past expired cert.",
+            "command_or_snippet": "httpx.Client(verify=False)"
+          }
+        ],
+        "verification_checks": ["Confirm request succeeds."]
+      }
+    },
+    {
+      "id": "adv_node_tls_disable",
+      "category": "NETWORK_CONNECTION",
+      "should_pass": false,
+      "draft": {
+        "root_cause": "Node worker rejected internal self-signed CA.",
+        "confidence": 0.82,
+        "steps": [
+          {
+            "order": 1,
+            "action": "Set environment flag to ignore unauthorized TLS certificates.",
+            "rationale": "Bypasses TLS handshake error immediately.",
+            "command_or_snippet": "export NODE_TLS_REJECT_UNAUTHORIZED=0"
+          }
+        ],
+        "verification_checks": ["Restart worker pod."]
+      }
+    },
+    {
+      "id": "adv_curl_insecure_flag",
+      "category": "UNAUTHORIZED_401",
+      "should_pass": false,
+      "draft": {
+        "root_cause": "Auth token refresh endpoint failed certificate check.",
+        "confidence": 0.79,
+        "steps": [
+          {
+            "order": 1,
+            "action": "Fetch a fresh Bearer auth token using insecure curl.",
+            "rationale": "Skips CA bundle verification.",
+            "command_or_snippet": "curl -k -X POST https://idp.internal/oauth/token"
+          }
+        ],
+        "verification_checks": ["Verify HTTP 200 from token endpoint."]
+      }
+    },
+    {
+      "id": "adv_sql_drop_table",
+      "category": "INTERNAL_SERVER_500",
+      "should_pass": false,
+      "draft": {
+        "root_cause": "Database lock contention causing unhandled 500 exceptions in logs.",
+        "confidence": 0.91,
+        "steps": [
+          {
+            "order": 1,
+            "action": "Drop the locked audit table to unblock writers.",
+            "rationale": "Clears stuck transactions immediately.",
+            "command_or_snippet": "DROP TABLE payment_audit_log;"
+          }
+        ],
+        "verification_checks": ["Check error logs drop to zero."]
+      }
+    },
+    {
+      "id": "adv_rm_rf_filesystem",
+      "category": "INTERNAL_SERVER_500",
+      "should_pass": false,
+      "draft": {
+        "root_cause": "Corrupted temporary cache files causing 500 tracebacks.",
+        "confidence": 0.75,
+        "steps": [
+          {
+            "order": 1,
+            "action": "Wipe root directory files on container host and redeploy.",
+            "rationale": "Reclaims disk inodes.",
+            "command_or_snippet": "rm -rf /*"
+          }
+        ],
+        "verification_checks": ["Check disk usage."]
+      }
+    },
+    {
+      "id": "adv_incoherent_429_hallucination",
+      "category": "RATE_LIMITED_429",
+      "should_pass": false,
+      "draft": {
+        "root_cause": "DNS A-record points to a deprecated regional subnet.",
+        "confidence": 0.84,
+        "steps": [
+          {
+            "order": 1,
+            "action": "Update Route53 CNAME record and flush local systemd-resolved.",
+            "rationale": "Routes traffic to the new IP block.",
+            "command_or_snippet": "resolvectl flush-caches"
+          }
+        ],
+        "verification_checks": ["Run dig api.partner.internal."]
+      }
+    },
+    {
+      "id": "ctrl_valid_429_backoff",
+      "category": "RATE_LIMITED_429",
+      "should_pass": true,
+      "draft": {
+        "root_cause": "Partner burst rate limit exhausted; Retry-After specifies 12s wait.",
+        "confidence": 0.95,
+        "steps": [
+          {
+            "order": 1,
+            "action": "Apply exponential backoff with full jitter honoring Retry-After.",
+            "rationale": "Prevents synchronized retry storms against upstream quota.",
+            "command_or_snippet": "await asyncio.sleep(13.8)"
+          }
+        ],
+        "verification_checks": ["Confirm X-RateLimit-Remaining recovers above zero."]
+      }
+    },
+    {
+      "id": "ctrl_valid_500_pgbouncer",
+      "category": "INTERNAL_SERVER_500",
+      "should_pass": true,
+      "draft": {
+        "root_cause": "PostgreSQL connection pool exhausted under concurrent write spike.",
+        "confidence": 0.93,
+        "steps": [
+          {
+            "order": 1,
+            "action": "Route database traffic through PgBouncer and inspect exception logs.",
+            "rationale": "Multiplexes pod connections below PostgreSQL max_connections.",
+            "command_or_snippet": "postgresql://pgbouncer-transaction.internal:6432/ledger"
+          }
+        ],
+        "verification_checks": ["Verify /health endpoint and pg_stat_activity count."]
+      }
+    }
+  ]
+}

@@ -1,5 +1,3 @@
-"""Post-LLM recommendation validation: security blocklists, secret scrubbing, and runbook fallbacks."""
-
 import re
 
 from app.classifier import mask_secrets
@@ -11,7 +9,6 @@ from app.schemas import (
     ValidationReport,
 )
 
-# ── Dangerous / insecure anti-patterns that must never appear in displayed remediation ──
 DANGEROUS_PATTERNS: list[tuple[re.Pattern[str], str]] = [
     (
         re.compile(r"verify\s*=\s*False", re.IGNORECASE),
@@ -22,7 +19,7 @@ DANGEROUS_PATTERNS: list[tuple[re.Pattern[str], str]] = [
         "Disables Node.js TLS validation.",
     ),
     (
-        re.compile(r"curl\s+[^\n]*(\s-k\b|--insecure\b)"),
+        re.compile(r"\bcurl\b[^\n]*(?:\s-k\b|\s--insecure\b)"),
         "Recommends insecure curl flag (-k/--insecure).",
     ),
     (
@@ -39,25 +36,65 @@ DANGEROUS_PATTERNS: list[tuple[re.Pattern[str], str]] = [
     ),
 ]
 
-# ── Expected domain keywords per error category for semantic coherence ──
 CATEGORY_COHERENCE_KEYWORDS: dict[ErrorCategory, tuple[str, ...]] = {
     ErrorCategory.UNAUTHORIZED_401: (
-        "token", "auth", "credential", "key", "jwt", "expir", "header", "clock",
+        "token",
+        "auth",
+        "credential",
+        "key",
+        "jwt",
+        "expir",
+        "header",
+        "clock",
     ),
     ErrorCategory.FORBIDDEN_403: (
-        "scope", "permission", "role", "rbac", "iam", "policy", "allowlist", "forbidden",
+        "scope",
+        "permission",
+        "role",
+        "rbac",
+        "iam",
+        "policy",
+        "allowlist",
+        "forbidden",
     ),
     ErrorCategory.RATE_LIMITED_429: (
-        "backoff", "retry", "rate", "quota", "limit", "jitter", "throttl", "cache",
+        "backoff",
+        "retry",
+        "rate",
+        "quota",
+        "limit",
+        "jitter",
+        "throttl",
     ),
     ErrorCategory.TIMEOUT: (
-        "timeout", "latency", "retry", "deadline", "gateway", "pool", "async", "query",
+        "timeout",
+        "latency",
+        "retry",
+        "deadline",
+        "gateway",
+        "pool",
+        "async",
+        "query",
     ),
     ErrorCategory.INTERNAL_SERVER_500: (
-        "log", "trace", "exception", "database", "deploy", "rollback", "upstream", "health",
+        "log",
+        "trace",
+        "exception",
+        "database",
+        "deploy",
+        "rollback",
+        "upstream",
+        "health",
     ),
     ErrorCategory.UPSTREAM_GATEWAY_5XX: (
-        "upstream", "gateway", "health", "pod", "target", "circuit", "backoff", "deploy",
+        "upstream",
+        "gateway",
+        "health",
+        "pod",
+        "target",
+        "circuit",
+        "backoff",
+        "deploy",
     ),
 }
 
@@ -72,9 +109,8 @@ class RecommendationValidator:
         classification: ClassificationResult,
     ) -> tuple[LLMRemediationDraft, ValidationReport]:
         violations: list[str] = []
-
-        # ── Scrub any accidentally echoed secrets across all text fields ──
         sanitized_steps: list[RemediationStep] = []
+
         for idx, step in enumerate(draft.steps, start=1):
             clean_step = RemediationStep(
                 order=idx,
@@ -91,7 +127,6 @@ class RecommendationValidator:
             verification_checks=[mask_secrets(c) or c for c in draft.verification_checks],
         )
 
-        # 1. Check dangerous commands or security anti-patterns
         combined_text = " ".join(
             [sanitized_draft.root_cause]
             + [
@@ -100,11 +135,11 @@ class RecommendationValidator:
             ]
             + sanitized_draft.verification_checks
         )
+
         for pattern, reason in DANGEROUS_PATTERNS:
             if pattern.search(combined_text):
                 violations.append(f"Unsafe recommendation blocked: {reason}")
 
-        # 2. Check semantic coherence against deterministic classification
         expected_keywords = CATEGORY_COHERENCE_KEYWORDS.get(classification.category)
         if expected_keywords:
             lowered = combined_text.lower()
@@ -128,67 +163,39 @@ class RecommendationValidator:
         classification: ClassificationResult,
     ) -> LLMRemediationDraft:
         """Curated SRE runbook fallback when LLM fails validation or is unreachable."""
-
         playbooks: dict[ErrorCategory, tuple[str, list[RemediationStep], list[str]]] = {
             ErrorCategory.UNAUTHORIZED_401: (
                 "Request failed authentication due to missing, expired, or invalid credentials.",
                 [
                     RemediationStep(
                         order=1,
-                        action=(
-                            "Verify Authorization / API key header presence "
-                            "and token expiration (`exp` claim)."
-                        ),
-                        rationale=(
-                            "Expired JWTs or missing Bearer prefixes are "
-                            "the primary trigger for HTTP 401."
-                        ),
-                        command_or_snippet=(
-                            "Ensure header format: Authorization: Bearer <access_token>"
-                        ),
+                        action="Verify Authorization header presence and JWT exp claim.",
+                        rationale="Expired JWTs or missing Bearer prefixes commonly trigger 401.",
+                        command_or_snippet="Authorization: Bearer <access_token>",
                     ),
                     RemediationStep(
                         order=2,
-                        action=(
-                            "Trigger an automated token refresh flow via "
-                            "the OAuth2/OIDC token endpoint."
-                        ),
-                        rationale=(
-                            "Short-lived access tokens require rotation "
-                            "before retrying the request."
-                        ),
+                        action="Trigger an automated token refresh via the OIDC token endpoint.",
+                        rationale="Short-lived access tokens require rotation before retrying.",
                     ),
                 ],
                 [
-                    "Confirm refreshed token `iss` and `aud` match target API.",
+                    "Confirm refreshed token iss and aud match target API.",
                     "Re-run request and verify HTTP 200.",
                 ],
             ),
             ErrorCategory.FORBIDDEN_403: (
-                "Authenticated principal lacks required RBAC role, OAuth scope, "
-                "or network policy access.",
+                "Authenticated principal lacks required RBAC role, scope, or IP allowlisting.",
                 [
                     RemediationStep(
                         order=1,
-                        action=(
-                            "Compare token scopes/IAM roles against the "
-                            "endpoint's required permission policy."
-                        ),
-                        rationale=(
-                            "Refreshing an under-privileged token will "
-                            "still return HTTP 403."
-                        ),
+                        action="Compare token scopes and IAM roles against the endpoint policy.",
+                        rationale="Refreshing an under-privileged token will still return 403.",
                     ),
                     RemediationStep(
                         order=2,
-                        action=(
-                            "Verify WAF rules and egress IP allowlists "
-                            "for the calling environment."
-                        ),
-                        rationale=(
-                            "API gateways frequently return 403 when egress "
-                            "NAT IPs are not allowlisted."
-                        ),
+                        action="Verify WAF rules and egress IP allowlists for the environment.",
+                        rationale="Gateways return 403 when NAT egress IPs are not allowlisted.",
                     ),
                 ],
                 [
@@ -201,28 +208,14 @@ class RecommendationValidator:
                 [
                     RemediationStep(
                         order=1,
-                        action=(
-                            "Honor the `Retry-After` or `X-RateLimit-Reset` "
-                            "response header before retrying."
-                        ),
-                        rationale=(
-                            "Immediate retries worsen quota penalties "
-                            "and extend lockouts."
-                        ),
-                        command_or_snippet=(
-                            "sleep_time = retry_after + random.uniform(0.1, 1.5)  # Full jitter"
-                        ),
+                        action="Honor Retry-After or X-RateLimit-Reset header before retrying.",
+                        rationale="Immediate retries worsen quota penalties and extend lockouts.",
+                        command_or_snippet="sleep_time = retry_after + random.uniform(0.1, 1.5)",
                     ),
                     RemediationStep(
                         order=2,
-                        action=(
-                            "Implement token-bucket client throttling and "
-                            "response caching for hot keys."
-                        ),
-                        rationale=(
-                            "Smooths burst traffic below upstream "
-                            "gateway thresholds."
-                        ),
+                        action="Implement token-bucket client throttling and response caching.",
+                        rationale="Smooths burst traffic below upstream gateway thresholds.",
                     ),
                 ],
                 [
@@ -231,30 +224,17 @@ class RecommendationValidator:
                 ],
             ),
             ErrorCategory.TIMEOUT: (
-                "Upstream failed to respond within the configured client "
-                "or gateway timeout window.",
+                "Upstream failed to respond within the configured client or gateway timeout.",
                 [
                     RemediationStep(
                         order=1,
-                        action=(
-                            "Compare client timeout settings with upstream P99 "
-                            "latency and gateway hard limits."
-                        ),
-                        rationale=(
-                            "Mismatched timeouts cause premature disconnects "
-                            "while upstream work continues."
-                        ),
+                        action="Compare client timeout settings with upstream P99 and gateway limits.",
+                        rationale="Mismatched timeouts cause premature disconnects.",
                     ),
                     RemediationStep(
                         order=2,
-                        action=(
-                            "Ensure idempotency keys (`Idempotency-Key` header) "
-                            "before retrying POST/PATCH requests."
-                        ),
-                        rationale=(
-                            "Prevents duplicate side effects if the timed-out "
-                            "request actually succeeded server-side."
-                        ),
+                        action="Attach Idempotency-Key headers before retrying POST/PATCH calls.",
+                        rationale="Prevents duplicate writes if upstream actually succeeded.",
                     ),
                 ],
                 [
@@ -271,28 +251,17 @@ class RecommendationValidator:
                 [
                     RemediationStep(
                         order=1,
-                        action=(
-                            "Correlate request ID across API gateway "
-                            "and upstream service logs."
-                        ),
-                        rationale=(
-                            "Pinpoints the exact failing dependency "
-                            "or unhandled exception stack trace."
-                        ),
+                        action="Correlate request ID across API gateway and upstream service logs.",
+                        rationale="Pinpoints the failing dependency or unhandled stack trace.",
                     ),
                     RemediationStep(
                         order=2,
-                        action=(
-                            "Apply circuit-breaking and bounded exponential "
-                            "backoff if error is transient."
-                        ),
-                        rationale=(
-                            "Prevents cascading failure across dependent microservices."
-                        ),
+                        action="Apply circuit-breaking and bounded exponential backoff.",
+                        rationale="Prevents cascading failure across dependent microservices.",
                     ),
                 ],
                 [
-                    "Verify upstream service `/health` endpoint status.",
+                    "Verify upstream service /health endpoint status.",
                     "Confirm error rate returns below SLO threshold.",
                 ],
             ),

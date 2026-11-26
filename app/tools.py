@@ -1,5 +1,3 @@
-"""Structured diagnostic functions exposed as LLM tool-calling definitions."""
-
 import base64
 import json
 import re
@@ -7,9 +5,9 @@ from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from typing import Any
 
-from app.schemas import TroubleshootRequest
+from app.rag import RunbookRetriever
+from app.schemas import RunbookMatch, TroubleshootRequest
 
-# ── OpenAI-compatible tool definitions ──
 TOOL_DEFINITIONS: list[dict[str, Any]] = [
     {
         "type": "function",
@@ -17,7 +15,7 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
             "name": "inspect_auth_context",
             "description": (
                 "Inspects authentication headers and WWW-Authenticate challenges. Safely decodes "
-                "non-sensitive JWT metadata (expiration, issuer, scopes) without exposing raw secrets."
+                "non-sensitive JWT metadata (expiration, issuer, scopes) without exposing secrets."
             ),
             "parameters": {"type": "object", "properties": {}, "required": []},
         },
@@ -27,8 +25,8 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
         "function": {
             "name": "analyze_rate_limit_headers",
             "description": (
-                "Parses Retry-After, X-RateLimit-Remaining, and X-RateLimit-Reset headers to compute "
-                "exact wait durations and quota exhaustion metrics."
+                "Parses Retry-After, X-RateLimit-Remaining, and X-RateLimit-Reset headers to "
+                "compute exact wait durations and quota exhaustion metrics."
             ),
             "parameters": {"type": "object", "properties": {}, "required": []},
         },
@@ -50,40 +48,109 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
             "name": "extract_error_signatures",
             "description": (
                 "Parses structured JSON error payloads and scans logs for known infrastructure "
-                "signatures (DB pool exhaustion, Redis failures, TLS errors, OOM, CORS)."
+                "signatures (DB pool exhaustion, Redis failures, TLS errors, OOM)."
             ),
             "parameters": {"type": "object", "properties": {}, "required": []},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "search_internal_runbooks",
+            "description": (
+                "Searches internal SRE Markdown runbooks using hybrid RAG to retrieve organization-"
+                "specific remediation steps for HTTP errors and infrastructure signatures."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": {
+                        "type": "string",
+                        "description": "Search terms such as status code, signature, or service.",
+                    }
+                },
+                "required": [],
+            },
         },
     },
 ]
 
 
 class DiagnosticToolkit:
-    """Executes deterministic diagnostics on raw context in memory, returning safe structured facts."""
+    """Executes deterministic diagnostics and RAG runbook lookups in memory."""
 
-    def __init__(self, request: TroubleshootRequest) -> None:
+    def __init__(
+        self,
+        request: TroubleshootRequest,
+        retriever: RunbookRetriever | None = None,
+    ) -> None:
         self.req = request
+        self.retriever = retriever or RunbookRetriever()
         self.executed_tools: list[str] = []
+        self.retrieved_runbooks: list[RunbookMatch] = []
 
-    def execute(self, tool_name: str) -> dict[str, Any]:
+    def execute(
+        self,
+        tool_name: str,
+        raw_arguments: str | dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        args: dict[str, Any] = {}
+        if isinstance(raw_arguments, str) and raw_arguments.strip():
+            try:
+                parsed = json.loads(raw_arguments)
+                if isinstance(parsed, dict):
+                    args = parsed
+            except json.JSONDecodeError:
+                args = {}
+        elif isinstance(raw_arguments, dict):
+            args = raw_arguments
+
+        if tool_name == "search_internal_runbooks":
+            self.executed_tools.append(tool_name)
+            return self.search_internal_runbooks(query=args.get("query"))
+
         dispatch = {
             "inspect_auth_context": self.inspect_auth_context,
             "analyze_rate_limit_headers": self.analyze_rate_limit_headers,
             "analyze_latency_and_timeouts": self.analyze_latency_and_timeouts,
             "extract_error_signatures": self.extract_error_signatures,
         }
+
         if tool_name not in dispatch:
             return {"error": f"Unknown diagnostic tool: {tool_name}"}
+
         self.executed_tools.append(tool_name)
         return dispatch[tool_name]()
+
+    def search_internal_runbooks(self, query: str | None = None) -> dict[str, Any]:
+        effective_query = query
+        if not effective_query:
+            status = self.req.http_context.status_code if self.req.http_context else ""
+            body = (
+                (self.req.http_context.response_body or "")[:200] if self.req.http_context else ""
+            )
+            effective_query = f"{self.req.service_name} {status} {self.req.error_log or ''} {body}"
+
+        matches = self.retriever.search(effective_query, top_k=2)
+
+        seen = {(m.source_file, m.section) for m in self.retrieved_runbooks}
+        for match in matches:
+            if (match.source_file, match.section) not in seen:
+                self.retrieved_runbooks.append(match)
+                seen.add((match.source_file, match.section))
+
+        return {
+            "query_used": effective_query.strip(),
+            "matches": [m.model_dump() for m in matches],
+        }
 
     def _headers_lower(self, headers: dict[str, str]) -> dict[str, str]:
         return {k.lower(): v for k, v in headers.items()}
 
-    # ── Tool: inspect_auth_context ──
     def inspect_auth_context(self) -> dict[str, Any]:
         if not self.req.http_context:
             return {"present": False, "detail": "No HTTP context provided."}
+
         req_h = self._headers_lower(self.req.http_context.request_headers)
         resp_h = self._headers_lower(self.req.http_context.response_headers)
 
@@ -98,13 +165,13 @@ class DiagnosticToolkit:
             parts = auth_val.split(" ", 1)
             result["scheme"] = parts[0]
             if len(parts) == 2 and parts[0].lower() == "bearer":
-                token = parts[1].strip()
-                jwt_segments = token.split(".")
+                jwt_segments = parts[1].strip().split(".")
                 if len(jwt_segments) == 3:
                     result["is_jwt"] = True
                     result.update(self._decode_safe_jwt_claims(jwt_segments[1]))
                 else:
                     result["is_jwt"] = False
+
         return result
 
     @staticmethod
@@ -114,6 +181,7 @@ class DiagnosticToolkit:
             claims = json.loads(base64.urlsafe_b64decode(padded).decode("utf-8"))
             now_ts = int(datetime.now(timezone.utc).timestamp())
             exp = claims.get("exp")
+
             info: dict[str, Any] = {
                 "issuer": claims.get("iss"),
                 "audience": claims.get("aud"),
@@ -122,16 +190,16 @@ class DiagnosticToolkit:
             if isinstance(exp, (int, float)):
                 info["is_expired"] = now_ts >= exp
                 info["seconds_until_expiry"] = int(exp - now_ts)
+
             return {"jwt_claims_summary": info}
         except Exception:
             return {"jwt_decode_error": "Malformed JWT payload encoding."}
 
-    # ── Tool: analyze_rate_limit_headers ──
     def analyze_rate_limit_headers(self) -> dict[str, Any]:
         if not self.req.http_context:
             return {"rate_limit_headers_found": False}
-        resp_h = self._headers_lower(self.req.http_context.response_headers)
 
+        resp_h = self._headers_lower(self.req.http_context.response_headers)
         retry_after = resp_h.get("retry-after")
         remaining = resp_h.get("x-ratelimit-remaining") or resp_h.get("ratelimit-remaining")
         limit = resp_h.get("x-ratelimit-limit") or resp_h.get("ratelimit-limit")
@@ -139,6 +207,7 @@ class DiagnosticToolkit:
 
         wait_seconds: float | None = None
         now = datetime.now(timezone.utc)
+
         if retry_after:
             if retry_after.isdigit():
                 wait_seconds = float(retry_after)
@@ -150,11 +219,11 @@ class DiagnosticToolkit:
                     wait_seconds = None
         elif reset and reset.isdigit():
             reset_val = int(reset)
-            # Handle epoch seconds vs delta seconds
-            if reset_val > 1_000_000_000:
-                wait_seconds = float(max(0, reset_val - int(now.timestamp())))
-            else:
-                wait_seconds = float(reset_val)
+            wait_seconds = (
+                float(max(0, reset_val - int(now.timestamp())))
+                if reset_val > 1_000_000_000
+                else float(reset_val)
+            )
 
         return {
             "rate_limit_headers_found": any(
@@ -168,7 +237,6 @@ class DiagnosticToolkit:
             ),
         }
 
-    # ── Tool: analyze_latency_and_timeouts ──
     def analyze_latency_and_timeouts(self) -> dict[str, Any]:
         ctx = self.req.http_context
         if not ctx or ctx.elapsed_ms is None:
@@ -179,17 +247,11 @@ class DiagnosticToolkit:
         findings: list[str] = []
 
         if client_to and elapsed >= client_to * 0.95:
-            findings.append(
-                f"Elapsed time ({elapsed}ms) hit client-configured timeout ({client_to}ms)."
-            )
+            findings.append(f"Elapsed ({elapsed}ms) hit client timeout ({client_to}ms).")
         if 28_500 <= elapsed <= 30_500:
-            findings.append(
-                "Elapsed time (~29-30s) matches AWS API Gateway / Heroku hard timeout cliff."
-            )
+            findings.append("Elapsed (~29-30s) matches API Gateway hard timeout cliff.")
         if 59_000 <= elapsed <= 61_000:
-            findings.append(
-                "Elapsed time (~60s) matches standard ALB / Nginx proxy_read_timeout default."
-            )
+            findings.append("Elapsed (~60s) matches ALB / Nginx proxy_read_timeout default.")
 
         return {
             "latency_data_available": True,
@@ -199,7 +261,6 @@ class DiagnosticToolkit:
             "non_idempotent_method_risk": ctx.method in ("POST", "PATCH"),
         }
 
-    # ── Tool: extract_error_signatures ──
     def extract_error_signatures(self) -> dict[str, Any]:
         signatures: list[str] = []
         parsed_body: dict[str, Any] | None = None
@@ -208,44 +269,37 @@ class DiagnosticToolkit:
             try:
                 data = json.loads(self.req.http_context.response_body)
                 if isinstance(data, dict):
-                    parsed_body = {
-                        k: data[k]
-                        for k in (
-                            "error", "code", "error_code", "message",
-                            "detail", "details", "request_id",
-                        )
-                        if k in data
-                    }
+                    keys = ("error", "code", "error_code", "message", "detail", "request_id")
+                    parsed_body = {k: data[k] for k in keys if k in data}
             except json.JSONDecodeError:
                 pass
 
-        blob = (
-            f"{self.req.error_log or ''} "
-            f"{(self.req.http_context.response_body or '') if self.req.http_context else ''}"
-        )
+        body_str = (self.req.http_context.response_body or "") if self.req.http_context else ""
+        blob = f"{self.req.error_log or ''} {body_str}"
 
         known_patterns = {
             "db_connection_pool_exhausted": (
-                r"(QueuePool limit|too many clients already"
-                r"|HikariPool.*Connection is not available)"
+                r"(QueuePool limit|too many clients already|"
+                r"HikariPool.*Connection is not available)"
             ),
             "redis_unavailable": (
-                r"(RedisClusterException|ConnectionError.*6379"
-                r"|READONLY You can't write against a read only replica)"
+                r"(RedisClusterException|ConnectionError.*6379|"
+                r"READONLY You can't write)"
             ),
             "tls_certificate_error": (
                 r"(CERTIFICATE_VERIFY_FAILED|CERT_HAS_EXPIRED|Hostname mismatch)"
             ),
             "dns_resolution_failure": (
-                r"(Name or service not known|Temporary failure in name resolution|NXDOMAIN)"
+                r"(Name or service not known|"
+                r"Temporary failure in name resolution|NXDOMAIN)"
             ),
-            "out_of_memory": (
-                r"(OutOfMemoryError|MemoryError|Cannot allocate memory|OOMKilled)"
-            ),
+            "out_of_memory": (r"(OutOfMemoryError|MemoryError|Cannot allocate memory|OOMKilled)"),
             "jwt_signature_or_expiry": (
-                r"(TokenExpiredError|JsonWebTokenError|InvalidSignatureError|jwt expired)"
+                r"(TokenExpiredError|JsonWebTokenError|"
+                r"InvalidSignatureError|jwt expired)"
             ),
         }
+
         for label, pattern in known_patterns.items():
             if re.search(pattern, blob, re.IGNORECASE):
                 signatures.append(label)

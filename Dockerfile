@@ -9,6 +9,7 @@ RUN groupadd -r appgroup && useradd -r -g appgroup appuser
 
 COPY pyproject.toml ./
 COPY app ./app
+COPY runbooks ./runbooks
 
 RUN pip install --no-cache-dir --upgrade pip && \
     pip install --no-cache-dir . && \

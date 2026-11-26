@@ -45,6 +45,10 @@ class TroubleshootRequest(BaseModel):
     environment: Literal["dev", "staging", "prod"] = "prod"
     error_log: str | None = Field(default=None, max_length=30_000)
     http_context: HTTPContext | None = None
+    force_refresh: bool = Field(
+        default=False,
+        description="Bypass Redis/memory deduplication cache and force a fresh analysis.",
+    )
 
     @model_validator(mode="after")
     def require_log_or_http_context(self) -> "TroubleshootRequest":
@@ -81,12 +85,43 @@ class ValidationReport(BaseModel):
     violations: list[str] = Field(default_factory=list)
 
 
+class RunbookMatch(BaseModel):
+    source_file: str
+    section: str
+    score: float
+    excerpt: str
+
+
+class DeduplicationMeta(BaseModel):
+    fingerprint: str
+    is_duplicate: bool
+    occurrence_count: int = Field(..., ge=1)
+    backend: Literal["redis", "memory", "bypassed"]
+    ttl_remaining_seconds: int = Field(default=0, ge=0)
+
+
+class ChannelDelivery(BaseModel):
+    channel: Literal["slack", "pagerduty"]
+    delivered: bool
+    status_code: int | None = None
+    detail: str
+
+
+class NotificationReport(BaseModel):
+    triggered: bool = False
+    suppressed_reason: str | None = None
+    deliveries: list[ChannelDelivery] = Field(default_factory=list)
+
+
 class TroubleshootResponse(BaseModel):
     incident_id: str
     classification: ClassificationResult
     diagnostics_executed: list[str]
+    retrieved_runbooks: list[RunbookMatch] = Field(default_factory=list)
     root_cause: str
     confidence: float
     remediation_steps: list[RemediationStep]
     verification_checks: list[str]
     validation: ValidationReport
+    deduplication: DeduplicationMeta
+    notifications: NotificationReport = Field(default_factory=NotificationReport)
