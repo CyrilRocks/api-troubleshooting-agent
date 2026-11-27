@@ -1,0 +1,27 @@
+services:
+  - type: web
+    name: api-troubleshooting-agent
+    runtime: docker
+    plan: free
+    healthCheckPath: /health
+    envVars:
+      - key: AGENT_API_KEYS
+        generateValue: true
+      - key: INBOUND_RATE_LIMIT_REQUESTS
+        value: "60"
+      - key: INBOUND_RATE_LIMIT_WINDOW_SECONDS
+        value: "60"
+      - key: DEDUP_TTL_SECONDS
+        value: "300"
+      - key: LLM_MODEL
+        value: gpt-4o-mini
+      - key: ALERT_MIN_SEVERITY
+        value: HIGH
+      - key: OPENAI_API_KEY
+        sync: false
+      - key: REDIS_URL
+        sync: false
+      - key: SLACK_WEBHOOK_URL
+        sync: false
+      - key: PAGERDUTY_ROUTING_KEY
+        sync: false

@@ -129,6 +129,23 @@ async def enforce_inbound_security(
     return caller_id
 
 
+@app.get("/", tags=["System"])
+async def root() -> dict[str, Any]:
+    return {
+        "service": "AI-Powered API Troubleshooting Agent",
+        "version": "1.3.0",
+        "status": "running",
+        "docs_url": "/docs",
+        "health_url": "/health",
+        "metrics_url": "/metrics",
+        "endpoints": [
+            "GET /api/v1/runbooks",
+            "POST /api/v1/classify",
+            "POST /api/v1/troubleshoot",
+        ],
+    }
+
+
 @app.get("/health", tags=["System"])
 async def health_check(request: Request) -> dict[str, Any]:
     retriever: RunbookRetriever | None = getattr(request.app.state, "retriever", None)
