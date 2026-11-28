@@ -74,14 +74,24 @@ class TroubleshootingAgent:
 
         if llm_client is _UNSET:
             active_key = openai_key or gemini_key
+            llm_timeout = float(os.getenv("LLM_TIMEOUT_SECONDS", "25.0"))
             if active_key:
                 resolved_base_url = explicit_base_url or (
                     GEMINI_OPENAI_BASE_URL if (gemini_key and not openai_key) else ""
                 )
                 self.client: AsyncOpenAI | None = (
-                    AsyncOpenAI(api_key=active_key, base_url=resolved_base_url)
+                    AsyncOpenAI(
+                        api_key=active_key,
+                        base_url=resolved_base_url,
+                        timeout=llm_timeout,
+                        max_retries=1,
+                    )
                     if resolved_base_url
-                    else AsyncOpenAI(api_key=active_key)
+                    else AsyncOpenAI(
+                        api_key=active_key,
+                        timeout=llm_timeout,
+                        max_retries=1,
+                    )
                 )
             else:
                 self.client = None

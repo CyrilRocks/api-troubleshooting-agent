@@ -94,7 +94,14 @@ class InboundRateLimiter:
         )
         resolved_url = redis_url if redis_url is not None else os.getenv("REDIS_URL")
         self._redis: Any | None = redis_client or (
-            Redis.from_url(resolved_url, decode_responses=True) if resolved_url else None
+            Redis.from_url(
+                resolved_url,
+                decode_responses=True,
+                socket_connect_timeout=2.0,
+                socket_timeout=2.0,
+            )
+            if resolved_url
+            else None
         )
         self._memory_windows: dict[str, tuple[int, int]] = {}
 
