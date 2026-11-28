@@ -14,10 +14,14 @@ services:
       - key: DEDUP_TTL_SECONDS
         value: "300"
       - key: LLM_MODEL
-        value: gpt-4o-mini
+        value: ""
       - key: ALERT_MIN_SEVERITY
         value: HIGH
       - key: OPENAI_API_KEY
+        sync: false
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: LLM_BASE_URL
         sync: false
       - key: REDIS_URL
         sync: false

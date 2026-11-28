@@ -8,6 +8,17 @@ from typing import Any
 from app.rag import RunbookRetriever
 from app.schemas import RunbookMatch, TroubleshootRequest
 
+_OPTIONAL_FOCUS_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "focus": {
+            "type": "string",
+            "description": "Optional brief diagnostic focus or indicator to check.",
+        }
+    },
+    "required": [],
+}
+
 TOOL_DEFINITIONS: list[dict[str, Any]] = [
     {
         "type": "function",
@@ -17,7 +28,7 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                 "Inspects authentication headers and WWW-Authenticate challenges. Safely decodes "
                 "non-sensitive JWT metadata (expiration, issuer, scopes) without exposing secrets."
             ),
-            "parameters": {"type": "object", "properties": {}, "required": []},
+            "parameters": _OPTIONAL_FOCUS_SCHEMA,
         },
     },
     {
@@ -28,7 +39,7 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                 "Parses Retry-After, X-RateLimit-Remaining, and X-RateLimit-Reset headers to "
                 "compute exact wait durations and quota exhaustion metrics."
             ),
-            "parameters": {"type": "object", "properties": {}, "required": []},
+            "parameters": _OPTIONAL_FOCUS_SCHEMA,
         },
     },
     {
@@ -39,7 +50,7 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                 "Compares observed elapsed_ms against client timeout settings and standard cloud "
                 "gateway timeout cliffs (e.g., 29s API Gateway, 60s ALB/Nginx)."
             ),
-            "parameters": {"type": "object", "properties": {}, "required": []},
+            "parameters": _OPTIONAL_FOCUS_SCHEMA,
         },
     },
     {
@@ -50,7 +61,7 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                 "Parses structured JSON error payloads and scans logs for known infrastructure "
                 "signatures (DB pool exhaustion, Redis failures, TLS errors, OOM)."
             ),
-            "parameters": {"type": "object", "properties": {}, "required": []},
+            "parameters": _OPTIONAL_FOCUS_SCHEMA,
         },
     },
     {

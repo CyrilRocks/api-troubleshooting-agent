@@ -6,7 +6,7 @@ from typing import Any
 
 from openai import AsyncOpenAI
 
-from app.classifier import ErrorClassifier, sanitize_request_for_llm
+from app.classifier import ErrorClassifier, mask_secrets, sanitize_request_for_llm
 from app.dedup import IncidentDeduplicator, compute_incident_fingerprint
 from app.metrics import DEFAULT_METRICS, MetricsCollector
 from app.notifier import IncidentNotifier
@@ -24,6 +24,7 @@ from app.validator import RecommendationValidator
 
 logger = logging.getLogger(__name__)
 _UNSET: Any = object()
+GEMINI_OPENAI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta/openai/"
 
 SYSTEM_PROMPT = """You are a Principal Site Reliability Engineer diagnosing API failures.
 1. Invoke diagnostic tools FIRST, including `search_internal_runbooks` to check internal SRE procedures, plus relevant header/signature tools.
@@ -54,12 +55,36 @@ class TroubleshootingAgent:
         model: str | None = None,
         max_tool_rounds: int = 3,
     ) -> None:
-        self.model: str = model or os.getenv("LLM_MODEL") or "gpt-4o-mini"
         self.max_tool_rounds = max_tool_rounds
 
+        openai_key = os.getenv("OPENAI_API_KEY", "").strip()
+        gemini_key = os.getenv("GEMINI_API_KEY", "").strip()
+        explicit_base_url = (
+            os.getenv("LLM_BASE_URL") or os.getenv("OPENAI_BASE_URL") or ""
+        ).strip()
+
+        if model:
+            self.model: str = model
+        elif os.getenv("LLM_MODEL"):
+            self.model = os.getenv("LLM_MODEL", "gpt-4o-mini")
+        elif gemini_key and not openai_key:
+            self.model = "gemini-3.8-flash"
+        else:
+            self.model = "gpt-4o-mini"
+
         if llm_client is _UNSET:
-            api_key = os.getenv("OPENAI_API_KEY")
-            self.client: AsyncOpenAI | None = AsyncOpenAI(api_key=api_key) if api_key else None
+            active_key = openai_key or gemini_key
+            if active_key:
+                resolved_base_url = explicit_base_url or (
+                    GEMINI_OPENAI_BASE_URL if (gemini_key and not openai_key) else ""
+                )
+                self.client: AsyncOpenAI | None = (
+                    AsyncOpenAI(api_key=active_key, base_url=resolved_base_url)
+                    if resolved_base_url
+                    else AsyncOpenAI(api_key=active_key)
+                )
+            else:
+                self.client = None
         else:
             self.client = llm_client
 
@@ -217,6 +242,8 @@ class TroubleshootingAgent:
             if not toolkit.executed_tools:
                 self._run_baseline_diagnostics(toolkit)
             fallback = RecommendationValidator.build_deterministic_fallback(classification)
+            safe_err = mask_secrets(str(exc)) or ""
+            detail = f": {safe_err[:160]}" if safe_err else ""
             return self._assemble_response(
                 incident_id=incident_id,
                 classification=classification,
@@ -226,7 +253,7 @@ class TroubleshootingAgent:
                 validation=ValidationReport(
                     is_valid=False,
                     status="FALLBACK_APPLIED",
-                    violations=[f"LLM pipeline error: {type(exc).__name__}"],
+                    violations=[f"LLM pipeline error: {type(exc).__name__}{detail}"],
                 ),
                 fingerprint=fingerprint,
             )

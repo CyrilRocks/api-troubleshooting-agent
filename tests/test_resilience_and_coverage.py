@@ -360,3 +360,30 @@ def test_latency_tool_schema_guard_and_unknown_category():
     assert len(lat["findings"]) == 2
     assert sig["structured_error_fields"]["error"] == "deadline_exceeded"
     assert "error" in bad
+
+
+def test_gemini_env_autoconfig_and_tool_schema_compatibility(monkeypatch):
+    from app.agent import GEMINI_OPENAI_BASE_URL
+    from app.tools import TOOL_DEFINITIONS
+
+    for tool_def in TOOL_DEFINITIONS:
+        params = tool_def["function"]["parameters"]
+        assert len(params["properties"]) >= 1
+
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    monkeypatch.delenv("LLM_MODEL", raising=False)
+    monkeypatch.delenv("LLM_BASE_URL", raising=False)
+    monkeypatch.setenv("GEMINI_API_KEY", "AIzaFakeGeminiKeyForTestOnly123456")
+
+    gemini_agent = TroubleshootingAgent(
+        deduplicator=IncidentDeduplicator(redis_url=""),
+        notifier=IncidentNotifier(
+            slack_webhook_url="",
+            pagerduty_routing_key="",
+            metrics=MetricsCollector(registry=CollectorRegistry()),
+        ),
+        metrics=MetricsCollector(registry=CollectorRegistry()),
+    )
+    assert gemini_agent.client is not None
+    assert gemini_agent.model == "gemini-3.8-flash"
+    assert str(gemini_agent.client.base_url) == GEMINI_OPENAI_BASE_URL

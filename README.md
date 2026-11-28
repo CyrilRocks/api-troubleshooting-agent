@@ -515,20 +515,24 @@ Open **`http://127.0.0.1:8000/docs`** in your browser to test every endpoint int
 
 ---
 
-### 7.2 Mode B: Local Python with Live OpenAI Reasoning
+### 7.2 Mode B: Local Python with Live Gemini or OpenAI Reasoning
 
-Export `OPENAI_API_KEY` (and optional `AGENT_API_KEYS` / webhook URLs) before starting Uvicorn:
+Export either `GEMINI_API_KEY` (uses Google AI Studio's OpenAI-compatible endpoint + `gemini-3.8-flash` automatically) or `OPENAI_API_KEY` before starting Uvicorn:
 
 ```bash
-# macOS / Linux:
-export OPENAI_API_KEY="sk-your-openai-api-key"
-export LLM_MODEL="gpt-4o-mini"
+# Option 1 — Google Gemini API (Free Tier or Paid AI Studio Key):
+export GEMINI_API_KEY="AIza...your-gemini-api-key"
 export AGENT_API_KEYS="local-dev-key-123"
 uvicorn app.main:app --reload --port 8000
 
-# Windows PowerShell:
-# $env:OPENAI_API_KEY="sk-your-openai-api-key"
-# $env:LLM_MODEL="gpt-4o-mini"
+# Option 2 — OpenAI API:
+# export OPENAI_API_KEY="sk-your-openai-api-key"
+# export LLM_MODEL="gpt-4o-mini"
+# export AGENT_API_KEYS="local-dev-key-123"
+# uvicorn app.main:app --reload --port 8000
+
+# Windows PowerShell (Gemini):
+# $env:GEMINI_API_KEY="AIza...your-gemini-api-key"
 # $env:AGENT_API_KEYS="local-dev-key-123"
 # uvicorn app.main:app --reload --port 8000
 ```
@@ -898,8 +902,10 @@ Triggered automatically on every `push` and `pull_request` to `main`:
 | `AGENT_API_KEYS` | `CSV string` | `""` *(open locally)* | Comma-separated valid API keys verified via `secrets.compare_digest` against the `X-API-Key` header. Set to `dev-secret-api-key` in `docker-compose.yml` and auto-generated in `render.yaml`. |
 | `INBOUND_RATE_LIMIT_REQUESTS` | `int` | `60` | Maximum `/api/v1/*` calls allowed per caller (`key:<hash>` or `ip:<addr>`) per window. |
 | `INBOUND_RATE_LIMIT_WINDOW_SECONDS` | `int` | `60` | Fixed rate-limit window duration in seconds. |
-| `OPENAI_API_KEY` | `string` | `""` | OpenAI API key for live tool-calling. Leave empty to run in deterministic offline mode. |
-| `LLM_MODEL` | `string` | `gpt-4o-mini` | OpenAI Chat Completions model identifier. |
+| `OPENAI_API_KEY` | `string` | `""` | OpenAI API key for live tool-calling. Leave empty (along with `GEMINI_API_KEY`) to run in deterministic offline mode. |
+| `GEMINI_API_KEY` | `string` | `""` | Google AI Studio Gemini API key; automatically configures Gemini's OpenAI-compatible endpoint and `gemini-3.8-flash` when `OPENAI_API_KEY` is unset. |
+| `LLM_BASE_URL` | `URL string` | `""` | Optional OpenAI-compatible API base URL override (defaults to Gemini's `/v1beta/openai/` when `GEMINI_API_KEY` is used). |
+| `LLM_MODEL` | `string` | `gpt-4o-mini` / `gemini-3.8-flash` | Chat Completions model identifier (defaults to `gemini-3.8-flash` when only `GEMINI_API_KEY` is set). |
 | `REDIS_URL` | `URL string` | `""` | Async Redis connection URL (`redis://redis:6379/0`). Automatically falls back to in-memory storage when empty or unreachable. |
 | `DEDUP_TTL_SECONDS` | `int` | `300` | Seconds to cache validated diagnoses and suppress duplicate storm notifications. |
 | `RUNBOOK_DIR` | `path` | `./runbooks` | Filesystem directory scanned for `*.md` SRE runbooks on startup. |
